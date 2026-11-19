@@ -77,6 +77,23 @@ tasks.withType<Test> {
   testLogging.showStandardStreams = project.findProperty("showStandardStreams")?.toString()?.toBoolean()?: false
 }
 
+// Run tests on another JDK while Gradle itself stays on 17+ (see dev/test-matrix.sh):
+//   ./gradlew test -Pjdk=java21 -Ptarget=8 -PtestJavaHome=/path/to/jdk8
+val testJavaHome = project.findProperty("testJavaHome")?.toString()
+if (testJavaHome != null) {
+  val testJava = file("$testJavaHome/bin/java")
+  check(testJava.isFile) { "testJavaHome: not found $testJava" }
+  val releaseFile = file("$testJavaHome/release")
+  val isJava8 = releaseFile.isFile && releaseFile.readText().contains("JAVA_VERSION=\"1.8")
+  tasks.withType<Test> {
+    executable = testJava.path
+    if (isJava8) {
+      // profile jvmArgs (--add-opens/--add-exports) are rejected by Java 8
+      jvmArgs = jvmArgs.orEmpty().filterNot { it.startsWith("--add-") }
+    }
+  }
+}
+
 configurations {
   testImplementation {
     extendsFrom(compileOnly.get())

@@ -15,16 +15,19 @@
  */
 package com.github.harbby.gadtry.jvm;
 
-import com.github.harbby.gadtry.base.Platform;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 
 import java.lang.instrument.Instrumentation;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 
-import static com.github.harbby.gadtry.base.MoreObjects.checkState;
-
+/**
+ * Runs in the child vm before main, must not depend on Platform (sun.misc.Unsafe), see {@link ForkVmProcess}.
+ */
 public class JvmAgent
 {
     private JvmAgent() {}
@@ -33,19 +36,51 @@ public class JvmAgent
             throws Exception
     {
         String[] split = agentArgs.split(":");
-        checkState(split.length == 2, "-javaagent:agent.jar=oldClass:newClassName");
+        if (split.length != 2) {
+            throw new IllegalStateException("-javaagent:agent.jar=oldClass:newClassName");
+        }
         Class<?> oldMainClass = Class.forName(split[0]);
         String mainClass = (oldMainClass.getPackage().getName() + "." + split[1]).replace(".", "/");
         ClassReader classReader = new ClassReader(oldMainClass.getName());
         ClassWriter classWriter = new ClassWriter(classReader, 0);
         classReader.accept(new ClassModify(Opcodes.ASM9, classWriter, mainClass), ClassReader.SKIP_DEBUG);
-        byte[] byteCode = classWriter.toByteArray();
-        // IOUtils.write(byteCode, new File("out/1.class"));
-        if (Platform.getJavaVersion() > 8) {
-            Platform.defineClass(oldMainClass, byteCode);
+        defineClass(oldMainClass, classWriter.toByteArray());
+    }
+
+    /**
+     * Defines the class next to {@code buddyClass} (same package and loader).
+     * Java 9+ uses Lookup.defineClass, Java 8 uses ClassLoader.defineClass; reflection keeps the Java 8 source level.
+     */
+    private static Class<?> defineClass(Class<?> buddyClass, byte[] byteCode)
+            throws Exception
+    {
+        Method defineClass;
+        Object target;
+        Object[] args;
+        try {
+            Method privateLookupIn = MethodHandles.class.getMethod("privateLookupIn", Class.class, MethodHandles.Lookup.class);
+            defineClass = MethodHandles.Lookup.class.getMethod("defineClass", byte[].class);
+            target = privateLookupIn.invoke(null, buddyClass, MethodHandles.lookup());
+            args = new Object[] {byteCode};
         }
-        else {
-            Platform.defineClass(byteCode, ClassLoader.getSystemClassLoader());
+        catch (NoSuchMethodException java8) {
+            defineClass = ClassLoader.class.getDeclaredMethod("defineClass", String.class, byte[].class, int.class, int.class);
+            defineClass.setAccessible(true);
+            target = buddyClass.getClassLoader();
+            args = new Object[] {null, byteCode, 0, byteCode.length};
+        }
+        try {
+            return (Class<?>) defineClass.invoke(target, args);
+        }
+        catch (InvocationTargetException e) {
+            Throwable cause = e.getTargetException();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw e;
         }
     }
 

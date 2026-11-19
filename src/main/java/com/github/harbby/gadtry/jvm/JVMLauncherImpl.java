@@ -15,20 +15,16 @@
  */
 package com.github.harbby.gadtry.jvm;
 
-import com.github.harbby.gadtry.base.ArrayUtil;
 import com.github.harbby.gadtry.base.Serializables;
 import com.github.harbby.gadtry.base.Strings;
-import com.github.harbby.gadtry.io.IOUtils;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -36,14 +32,11 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static com.github.harbby.gadtry.base.Platform.isWindows;
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
 public class JVMLauncherImpl<R>
         implements JVMLauncher<R>
 {
-    public static final byte[] VM_HEADER = "hello gadtry!".getBytes(UTF_8);
-
     private final VmCallable<R> task;
     private final Collection<URL> userJars;
     private final Consumer<String> consoleHandler;
@@ -128,72 +121,64 @@ public class JVMLauncherImpl<R>
     private VmPromise<R> startAndGetByte(byte[] task)
             throws IOException
     {
-        ProcessBuilder builder = new ProcessBuilder(buildMainArg(otherVmOps))
-                .redirectErrorStream(false);
-        if (workDirectory != null && workDirectory.exists() && workDirectory.isDirectory()) {
-            builder.directory(workDirectory);
-        }
-        if (redirectOutputToNull) {
-            // builder.redirectOutput(DISCARD);
-            builder.redirectError(DISCARD);
-        }
-
-        builder.environment().putAll(environment);
-        Process process = builder.start();
-
-        //send task to child vm
-        OutputStream os = process.getOutputStream();
+        VmChannel channel = VmChannel.open();
         try {
-            os.write(task);
-            os.flush();
-            checkVMHeader(process); // process startup ack
+            ProcessBuilder builder = new ProcessBuilder(buildMainArg(otherVmOps, channel))
+                    .redirectErrorStream(false);
+            if (workDirectory != null && workDirectory.exists() && workDirectory.isDirectory()) {
+                builder.directory(workDirectory);
+            }
+            if (redirectOutputToNull) {
+                builder.redirectError(DISCARD);
+                if (!channel.usesStdout()) {
+                    builder.redirectOutput(DISCARD);
+                }
+            }
+
+            builder.environment().putAll(environment);
+            Process process = builder.start();
+            try {
+                OutputStream os = process.getOutputStream();
+                os.write(task);
+                os.flush();
+            }
+            catch (IOException e) {
+                // child vm exited, the promise reports its exit code and output
+            }
+            return new VmPromiseImpl<>(process, consoleHandler, classLoader, timeoutNanos, channel);
         }
-        catch (IOException e) {
-            // child vm exited
+        catch (IOException | RuntimeException e) {
+            channel.close();
+            throw e;
         }
-        catch (InterruptedException e) {
-            // Interrupted
-            process.destroy();
-        }
-        return new VmPromiseImpl<>(process, consoleHandler, classLoader, timeoutNanos);
     }
 
-    private void checkVMHeader(Process process)
-            throws IOException, InterruptedException
+    private static String toPath(URL url)
     {
-        InputStream sysErr = process.getInputStream();
-        //check child state
-        int first = sysErr.read();
-        if (first == -1) {
-            throw new JVMException("child process init failed, exit code " + process.waitFor());
+        try {
+            return new File(url.toURI()).getPath();
         }
-        byte[] headBuffer = new byte[VM_HEADER.length];
-        headBuffer[0] = (byte) first;
-        int len = IOUtils.tryReadFully(sysErr, headBuffer, 1, headBuffer.length - 1);
-        if (len != headBuffer.length - 1) {
-            String err = new String(headBuffer, 0, len + 1, UTF_8);
-            throw new JVMException(String.format("child process init failed, exit code %s, %s", process.waitFor(), err));
-        }
-        else if (!Arrays.equals(VM_HEADER, headBuffer)) {
-            //check child jvm header failed
-            byte[] failedByes = IOUtils.readAllBytes(sysErr);
-            byte[] errorMsg = ArrayUtil.merge(headBuffer, failedByes);
-            String err = new String(errorMsg, UTF_8).trim();
-            throw new JVMException(String.format("child process init failed, exit code %s, %s", process.waitFor(), err));
+        catch (URISyntaxException | IllegalArgumentException e) {
+            return url.getPath();
         }
     }
 
     private String getUserAddClasspath()
     {
         return userJars.stream()
-                .map(URL::getPath)
+                .map(JVMLauncherImpl::toPath)
                 .collect(Collectors.joining(File.pathSeparator));
     }
 
-    private List<String> buildMainArg(List<String> otherVmOps)
+    private List<String> buildMainArg(List<String> otherVmOps, VmChannel channel)
     {
         List<String> ops = new ArrayList<>();
         ops.add(javaCmd.toString());
+        if (channel.usesStdout()) {
+            // keep HotSpot output (-verbose:gc/class, -XX:+PrintGCDetails on Java 8) off the stdout result channel,
+            // added before the user options so it can still be overridden
+            ops.add("-XX:+DisplayVMOutputToStderr");
+        }
         ops.addAll(otherVmOps);
 
         String classpath = getUserAddClasspath();
@@ -213,14 +198,15 @@ public class JVMLauncherImpl<R>
         }
         Class<?> processClass = JVMLauncher.class;
         if (Strings.isNotBlank(taskProcessName)) {
-            ops.add(String.format("-javaagent:%s=%s:%s", new File(url.getPath()).getPath(), processClass.getName(), taskProcessName));
+            ops.add(String.format("-javaagent:%s=%s:%s", toPath(url), processClass.getName(), taskProcessName));
             ops.add(processClass.getPackage().getName() + "." + taskProcessName);
         }
         else {
             ops.add(processClass.getName());
         }
         // args
-        Collections.addAll(ops, String.valueOf(autoExit));
+        ops.add(String.valueOf(autoExit));
+        ops.addAll(channel.childArgs());
         return ops;
     }
 }

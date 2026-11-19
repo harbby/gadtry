@@ -19,7 +19,6 @@ import com.github.harbby.gadtry.base.Platform;
 import com.github.harbby.gadtry.base.Threads;
 import com.github.harbby.gadtry.collection.MutableMap;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.io.BufferedReader;
@@ -70,26 +69,35 @@ public class JVMLaunchersTest
         Assertions.assertEquals(rs, Arrays.asList("line: 1", "line: 2", "line: 3"));
     }
 
-    @Disabled
+    /**
+     * child console lines must reach the consoleHandler while the child is still running, not when it exits
+     */
     @Test
     public void realtimeTest()
             throws InterruptedException
     {
+        long[] firstLineAt = new long[1];
         JVMLauncher<Integer> launcher = JVMLaunchers.<Integer>newJvm()
                 .task(() -> {
-                    for (int i = 0; i < 15; i++) {
-                        TimeUnit.SECONDS.sleep(1);
-                        System.out.println("time: " + System.currentTimeMillis());
-                    }
+                    System.out.println("tick");
+                    TimeUnit.MILLISECONDS.sleep(1500);
                     return 0;
                 })
                 .addUserJars(Collections.emptyList())
                 .setXms("16m")
                 .setXmx("16m")
-                .setConsole(System.out::println)
+                .setConsole(line -> {
+                    if ("tick".equals(line) && firstLineAt[0] == 0) {
+                        firstLineAt[0] = System.nanoTime();
+                    }
+                })
                 .build();
         int exitCode = launcher.startAndGet();
-        Assertions.assertEquals(exitCode, 0);
+        long returnedAt = System.nanoTime();
+        Assertions.assertEquals(0, exitCode);
+        Assertions.assertTrue(firstLineAt[0] > 0, "console line not received");
+        Assertions.assertTrue(TimeUnit.NANOSECONDS.toMillis(returnedAt - firstLineAt[0]) >= 1000,
+                "console line was not delivered in realtime");
     }
 
     @Test
@@ -255,7 +263,12 @@ public class JVMLaunchersTest
                     //TimeUnit.SECONDS.sleep(1000000);
                     System.out.println("System.out: child jvm is running.");
                     System.err.println("System.err: child jvm is running.");
-                    StackTraceElement element = Threads.getThreadCaller(Threads.getThreads()[0]);
+                    // thread order of getThreads() is JVM specific, Java 8 lists Signal Dispatcher first
+                    Thread mainThread = Arrays.stream(Threads.getThreads())
+                            .filter(thread -> "main".equals(thread.getName()))
+                            .findFirst()
+                            .orElseThrow(() -> new IllegalStateException("main thread not found"));
+                    StackTraceElement element = Threads.getThreadCaller(mainThread);
                     Arrays.stream(Thread.currentThread().getStackTrace()).forEach(x -> System.out.println(x));
                     System.out.println(element);
                     return element.getClassName();
@@ -302,22 +315,132 @@ public class JVMLaunchersTest
     public void testStartVMError()
             throws Exception
     {
+        List<String> logs = new ArrayList<>();
         JVMLauncher<Integer> launcher = JVMLaunchers.<Integer>newJvm()
                 .task(() -> 0)
                 .setClassLoader(this.getClass().getClassLoader())
                 .setXms("16m")
                 .setXmx("16m")
-                .setConsole(System.out::println)
+                .setConsole(logs::add)
                 .ignoreParentClasspath()
                 .build();
         try {
-            VmPromise<Integer> promise = launcher.start();
+            launcher.startAndGet();
             Assertions.fail();
         }
         catch (JVMException e) {
-            String errorMsg = e.getMessage();
-            Assertions.assertEquals("child process init failed, exit code 1", errorMsg);
+            Assertions.assertEquals("child process abnormal exit, exit code 1", e.getMessage());
+            Assertions.assertTrue(logs.stream().anyMatch(line -> line.contains(JVMLauncher.class.getName())), logs.toString());
         }
+    }
+
+    @Test
+    public void should_success_jvmWritesToStdout()
+            throws InterruptedException
+    {
+        // the stdout result channel used before Java 17 does not support JVM output on stdout
+        if (Platform.getJavaVersion() < 17) {
+            return;
+        }
+        List<String> logs = new ArrayList<>();
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .addVmOps("-Xlog:gc", "-Xlog:safepoint")
+                .setConsole(logs::add)
+                .task(() -> {
+                    System.gc();
+                    return "done";
+                })
+                .build();
+        Assertions.assertEquals("done", launcher.startAndGet());
+        Assertions.assertTrue(logs.stream().anyMatch(line -> line.contains("[gc]")), logs.toString());
+    }
+
+    @Test
+    public void should_success_verboseGc()
+            throws InterruptedException
+    {
+        // Java 8 prints -verbose:gc to stdout by default, which is the result channel there
+        List<String> logs = new ArrayList<>();
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .addVmOps("-verbose:gc")
+                .setConsole(logs::add)
+                .task(() -> {
+                    System.gc();
+                    return "done";
+                })
+                .build();
+        Assertions.assertEquals("done", launcher.startAndGet());
+        Assertions.assertTrue(logs.stream().anyMatch(line -> line.contains("GC")), logs.toString());
+    }
+
+    @Test
+    public void should_success_withoutSunMiscUnsafe()
+            throws InterruptedException
+    {
+        if (Platform.getJavaVersion() < 23) {
+            return;
+        }
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .addVmOps("--sun-misc-unsafe-memory-access=deny")
+                .task(() -> "done")
+                .build();
+        Assertions.assertEquals("done", launcher.startAndGet());
+    }
+
+    @Test
+    public void should_success_setNameWithoutSunMiscUnsafe()
+            throws InterruptedException
+    {
+        if (Platform.getJavaVersion() < 23) {
+            return;
+        }
+        String taskName = "TestForkJvmNoUnsafe";
+        List<String> logs = new ArrayList<>();
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .addVmOps("--sun-misc-unsafe-memory-access=deny")
+                .setName(taskName)
+                .setConsole(logs::add)
+                .task(() -> System.getProperty("sun.java.command").split(" ")[0])
+                .build();
+        Assertions.assertEquals(JVMLauncher.class.getPackage().getName() + "." + taskName, launcher.startAndGet());
+        Assertions.assertTrue(logs.stream().noneMatch(line -> line.contains("sun.misc.Unsafe")), logs.toString());
+    }
+
+    @Test
+    public void should_timeout_on_partialLine()
+    {
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .timeout(500, TimeUnit.MILLISECONDS)
+                .task(() -> {
+                    System.out.print("progress...");
+                    System.out.flush();
+                    TimeUnit.SECONDS.sleep(30);
+                    return "done";
+                })
+                .build();
+        long start = System.nanoTime();
+        Assertions.assertThrows(JVMTimeoutException.class, launcher::startAndGet);
+        Assertions.assertTrue(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) < 10);
+    }
+
+    @Test
+    public void should_keep_utf8_console_under_C_locale()
+            throws InterruptedException
+    {
+        List<String> logs = new ArrayList<>();
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .addEnvironment("LC_ALL", "C")
+                .addEnvironment("LANG", "C")
+                .setConsole(logs::add)
+                .task(() -> {
+                    System.out.println("中文日志");
+                    System.err.print("无换行");
+                    return "中文结果";
+                })
+                .build();
+        Assertions.assertEquals("中文结果", launcher.startAndGet());
+        Assertions.assertTrue(logs.contains("中文日志"), logs.toString());
+        Assertions.assertTrue(logs.contains("无换行"), logs.toString());
     }
 
     @Test

@@ -23,6 +23,8 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.lang.instrument.Instrumentation;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
@@ -158,5 +160,54 @@ public class VmFutureTest
         finally {
             promise.cancel();
         }
+    }
+
+    @Test
+    public void toCompletableFutureTest()
+            throws Exception
+    {
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .setXmx("32m")
+                .setConsole(System.out::println)
+                .task(() -> "done")
+                .build();
+        CompletableFuture<Integer> future = launcher.start().toCompletableFuture().thenApply(String::length);
+        Assertions.assertEquals(4, future.get(30, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void toCompletableFutureErrorTest()
+    {
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .setXmx("32m")
+                .setConsole(System.out::println)
+                .task(() -> {
+                    throw new IOException("form jvm task test");
+                }).build();
+        CompletableFuture<String> future = launcher.start().toCompletableFuture();
+        ExecutionException e = Assertions.assertThrows(ExecutionException.class, () -> future.get(30, TimeUnit.SECONDS));
+        Assertions.assertTrue(e.getCause() instanceof JVMException, String.valueOf(e.getCause()));
+        Assertions.assertTrue(e.getCause().getMessage().contains("java.io.IOException: form jvm task test"));
+    }
+
+    @Test
+    public void toCompletableFutureCancelTest()
+            throws InterruptedException
+    {
+        JVMLauncher<String> launcher = JVMLaunchers.<String>newJvm()
+                .setXmx("32m")
+                .setConsole(System.out::println)
+                .task(() -> {
+                    LockSupport.park();
+                    return "done";
+                }).build();
+        VmPromise<String> promise = launcher.start();
+        CompletableFuture<String> future = promise.toCompletableFuture();
+        Assertions.assertTrue(future.cancel(true));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (promise.isAlive() && System.nanoTime() < deadline) {
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
+        Assertions.assertFalse(promise.isAlive());
     }
 }

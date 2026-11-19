@@ -15,20 +15,24 @@
  */
 package com.github.harbby.gadtry.jvm;
 
-import com.github.harbby.gadtry.base.Platform;
 import com.github.harbby.gadtry.base.Serializables;
 import com.github.harbby.gadtry.base.Throwables;
-import sun.misc.Unsafe;
 
-import java.io.FilterOutputStream;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.lang.reflect.Field;
-import java.nio.charset.StandardCharsets;
+import java.io.PrintStream;
+import java.lang.reflect.Method;
 import java.util.concurrent.Callable;
 
-import static com.github.harbby.gadtry.jvm.JVMLauncherImpl.VM_HEADER;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
+/**
+ * Child vm entry, see {@link VmChannel}. Must not depend on Platform (sun.misc.Unsafe).
+ * <p>
+ * args: autoExit [unix socket path]
+ */
 public final class ForkVmProcess
 {
     private ForkVmProcess() {}
@@ -37,36 +41,73 @@ public final class ForkVmProcess
             throws Exception
     {
         boolean autoExit = Boolean.parseBoolean(args[0]);
-        OutputStream sysErr = initSysError();
-        doMain(autoExit, sysErr);
+        OutputStream channel = args.length > 1 ? connectSocket(args[1]) : redirectStdout();
+        doMain(autoExit, channel);
     }
 
-    private static void doMain(boolean autoExit, OutputStream sysErr)
+    private static OutputStream connectSocket(String path)
+            throws Exception
+    {
+        System.setOut(utf8Console(FileDescriptor.out));
+        System.setErr(utf8Console(FileDescriptor.err));
+        Method connect = Class.forName(ForkVmProcess.class.getPackage().getName() + ".UdsVmChannel")
+                .getDeclaredMethod("connect", String.class);
+        return (OutputStream) connect.invoke(null, path);
+    }
+
+    /**
+     * Java 8: stdout carries the result, System.out and System.err both go to stderr.
+     */
+    private static OutputStream redirectStdout()
+            throws IOException
+    {
+        System.out.flush();
+        PrintStream console = utf8Console(FileDescriptor.err);
+        System.setOut(console);
+        System.setErr(console);
+        return new FileOutputStream(FileDescriptor.out);
+    }
+
+    private static PrintStream utf8Console(FileDescriptor fd)
+            throws IOException
+    {
+        return new PrintStream(new FileOutputStream(fd), true, UTF_8.name());
+    }
+
+    private static void doMain(boolean autoExit, OutputStream channel)
     {
         try {
-            //1. send ack
-            sysErr.write(VM_HEADER, 0, VM_HEADER.length);
-            sysErr.flush();
-
-            //2. read sys.in
             Callable<?> task = Serializables.byteToObject(System.in, ClassLoader.getSystemClassLoader());
-            // check parent
             if (autoExit) {
                 Thread teakThread = new StdinListenerThread();
                 teakThread.setName("StdinListenerThread");
+                teakThread.setDaemon(true);
                 teakThread.start();
             }
-
-            //3. call task
             Object value = task.call();
             byte[] result = Serializables.serialize(value);
-            saveTarget(sysErr, result, true);
+            writeResult(channel, VmChannel.SUCCESS, result);
             System.exit(0);
         }
         catch (Throwable e) {
-            byte[] err = Throwables.getStackTraceAsString(e).getBytes(StandardCharsets.UTF_8);
-            saveTarget(sysErr, err, false);
+            byte[] err = Throwables.getStackTraceAsString(e).getBytes(UTF_8);
+            try {
+                writeResult(channel, VmChannel.FAILURE, err);
+            }
+            catch (IOException ioe) {
+                e.printStackTrace();
+            }
             System.exit(1);
+        }
+    }
+
+    private static void writeResult(OutputStream channel, byte status, byte[] payload)
+            throws IOException
+    {
+        try (OutputStream out = channel) {
+            out.write(status);
+            out.write(payload);
+            out.flush();
         }
     }
 
@@ -88,32 +129,6 @@ public final class ForkVmProcess
             catch (IOException e) {
                 // e.printStackTrace();
             }
-        }
-    }
-
-    private static OutputStream initSysError()
-            throws Exception
-    {
-        Unsafe unsafe = Platform.getUnsafe();
-        Field field = FilterOutputStream.class.getDeclaredField("out");
-        long offset = unsafe.objectFieldOffset(field);
-        OutputStream sysOut = (OutputStream) unsafe.getObject(System.out, offset);
-        OutputStream sysErr = (OutputStream) unsafe.getObject(System.err, offset);
-        // redirect Error Stream
-        unsafe.putObject(System.out, offset, sysErr);
-        return sysOut;
-    }
-
-    private static void saveTarget(OutputStream outputStream, byte[] bytes, boolean success)
-    {
-        try {
-            outputStream.write(success ? '0' : '1');
-            outputStream.write(bytes);
-            outputStream.flush();
-        }
-        catch (IOException e) {
-            // sys err failed
-            e.printStackTrace();
         }
     }
 }

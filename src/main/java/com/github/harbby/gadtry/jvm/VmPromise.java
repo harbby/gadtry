@@ -15,11 +15,25 @@
  */
 package com.github.harbby.gadtry.jvm;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 
+/**
+ * Handle of a running child vm.
+ * <p>
+ * Backpressure: the child's stdout/stderr pipes are only drained while {@link #call()} (or
+ * {@link #toCompletableFuture()}) is running. Until then the child blocks as soon as an OS pipe
+ * buffer is full (about 64KB on Linux), e.g. on heavy console output or a large result.
+ * This is intentional, a child is never consumed behind the caller's back.
+ * Use {@code VmBuilder.redirectOutputToNull()} to discard console output if the result is collected late.
+ * <p>
+ * The result can be consumed only once: use either {@code call} or {@code toCompletableFuture}.
+ * The child process is destroyed when the call returns.
+ */
 public interface VmPromise<R>
         extends Promise<R>
 {
@@ -34,6 +48,48 @@ public interface VmPromise<R>
     boolean isAlive();
 
     void cancel();
+
+    /**
+     * Waits for the result on a new daemon thread. Cancelling the future destroys the child vm.
+     */
+    default CompletableFuture<R> toCompletableFuture()
+    {
+        return toCompletableFuture(runnable -> {
+            Thread thread = new Thread(runnable, "gadtry-vm-promise");
+            thread.setDaemon(true);
+            thread.start();
+        });
+    }
+
+    /**
+     * Waits for the result on {@code executor}, which blocks one of its threads until the child exits.
+     * Cancelling the future destroys the child vm.
+     */
+    default CompletableFuture<R> toCompletableFuture(Executor executor)
+    {
+        requireNonNull(executor, "executor is null");
+        CompletableFuture<R> future = new CompletableFuture<>();
+        future.whenComplete((value, error) -> {
+            if (future.isCancelled()) {
+                cancel();
+            }
+        });
+        try {
+            executor.execute(() -> {
+                try {
+                    future.complete(call());
+                }
+                catch (Throwable e) {
+                    future.completeExceptionally(e);
+                }
+            });
+        }
+        catch (RuntimeException e) {
+            cancel();
+            future.completeExceptionally(e);
+        }
+        return future;
+    }
 
     default <E> VmPromise<E> map(Function<R, E> map)
     {
