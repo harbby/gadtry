@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "com.github.harbby"
-version = "2.0.0"  //SNAPSHOT
+version = "2.0.1"  //SNAPSHOT
 
 val jdk = project.findProperty("jdk")?: "java21"  //default -Pjdk=java11
 //val jdk: def = System.getProperty("jdk") ?: " -Djdk=java11
